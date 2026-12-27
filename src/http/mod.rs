@@ -299,11 +299,14 @@ fn build_nat_discovery(
             .or_else(|| fallback_host.clone())
             .or_else(|| advertiseable_bind_ip(state.config.stun_bind));
         if let Some(host) = host {
+            // 仅当 config 满足 4-socket 校验且 EmbeddedStun 确实已全量绑定成功（relay_stun_ports 为 Some）时才通告 true。
+            let supports_rfc5780 = crate::config::validate_stun_rfc5780_config(&state.config)
+                .is_ok_and(|opt| opt.is_some());
             stun_sites.push(StunSite {
                 id: "embedded".to_owned(),
                 host,
                 ports: state.config.public_stun_ports.unwrap_or(bound_ports),
-                supports_rfc5780: false,
+                supports_rfc5780,
             });
         }
     }

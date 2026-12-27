@@ -256,3 +256,130 @@ fn config_merges_and_validates_stun_settings() {
             .disable_embedded_stun
     );
 }
+
+/// Basic 双端口模式下收到带 change-IP / change-port 的 `CHANGE-REQUEST (0x0003)` 必须返回
+/// RFC 5389/5780 `420 Unknown Attribute`（列出 `0x0003`），而不是静默丢弃或伪造同 IP 响应。
+#[tokio::test]
+async fn basic_mode_returns_420_unknown_attribute_for_change_request() {
+    let stun = EmbeddedStun::start(&config(LOCAL)).await;
+    assert!(!stun.supports_rfc5780());
+    let target = (LOCAL, stun.ports().unwrap()[0]).into();
+    let client = UdpSocket::bind((LOCAL, 0)).await.unwrap();
+
+    for flags in [0x02u8, 0x04u8, 0x06u8] {
+        let mut req = REQUEST.to_vec();
+        req[2..4].copy_from_slice(&8u16.to_be_bytes());
+        req.extend_from_slice(&[0x00, 0x03, 0x00, 0x04, 0, 0, 0, flags]);
+        client.send_to(&req, target).await.unwrap();
+        let mut buf = [0u8; 128];
+        let (size, from) = timeout(Duration::from_secs(2), client.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(from, target);
+        assert_eq!(&buf[0..2], &[0x01, 0x11], "应返回 Binding Error Response");
+        assert_eq!(&buf[8..20], &REQUEST[8..20]);
+        let body = &buf[20..size];
+        assert_eq!(&body[0..2], &[0x00, 0x09], "应包含 ERROR-CODE");
+        assert_eq!(&body[6..8], &[4, 20], "错误码应为 420");
+        let err_len = usize::from(u16::from_be_bytes([body[2], body[3]]));
+        let next = 4 + err_len.next_multiple_of(4);
+        assert_eq!(
+            &body[next..next + 2],
+            &[0x00, 0x0a],
+            "应包含 UNKNOWN-ATTRIBUTES"
+        );
+        assert_eq!(
+            &body[next + 4..next + 6],
+            &[0x00, 0x03],
+            "应列出 CHANGE-REQUEST 0x0003"
+        );
+    }
+
+    // flags == 0 的 CHANGE-REQUEST 不要求切换地址，仍返回正常 Binding Success。
+    let mut noop = REQUEST.to_vec();
+    noop[2..4].copy_from_slice(&8u16.to_be_bytes());
+    noop.extend_from_slice(&[0x00, 0x03, 0x00, 0x04, 0, 0, 0, 0]);
+    assert_eq!(probe(&client, target, &noop).await.len(), 44);
+
+    // 畸形 CHANGE-REQUEST（长度非 4）必须被丢弃。
+    let mut malformed = REQUEST.to_vec();
+    malformed[2..4].copy_from_slice(&12u16.to_be_bytes());
+    malformed.extend_from_slice(&[0x00, 0x03, 0x00, 0x08, 0, 0, 0, 0, 0, 0, 0, 0]);
+    client.send_to(&malformed, target).await.unwrap();
+    assert!(
+        timeout(
+            Duration::from_millis(120),
+            client.recv_from(&mut [0u8; 128])
+        )
+        .await
+        .is_err()
+    );
+    stun.shutdown().await;
+}
+
+/// 若环境提供 `127.0.0.1` 与 `127.0.0.2` 两个单播回环地址，完整验证 4-socket RFC 5780
+/// 的 `OTHER-ADDRESS`、`RESPONSE-ORIGIN`、`CHANGE-REQUEST` 与 `PADDING (0x0026)`。
+#[tokio::test]
+async fn full_rfc5780_quad_socket_handles_change_request_and_padding() {
+    let alt_ip = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
+    if UdpSocket::bind(SocketAddr::new(alt_ip, 0)).await.is_err() {
+        return;
+    }
+    let mut cfg = config(LOCAL);
+    cfg.stun_alt_ip = Some(alt_ip);
+    let stun = EmbeddedStun::start(&cfg).await;
+    let Some(ports) = stun.ports() else {
+        return;
+    };
+    assert!(stun.supports_rfc5780());
+    assert_ne!(ports[0], ports[1]);
+
+    let client = UdpSocket::bind((LOCAL, 0)).await.unwrap();
+    let target_a1 = SocketAddr::new(LOCAL, ports[0]);
+    let target_a2 = SocketAddr::new(LOCAL, ports[1]);
+    let target_b1 = SocketAddr::new(alt_ip, ports[0]);
+    let target_b2 = SocketAddr::new(alt_ip, ports[1]);
+
+    let parse_attr_addr = |packet: &[u8], kind: u16| -> Option<SocketAddr> {
+        let mut off = 20;
+        while off + 4 <= packet.len() {
+            let t = u16::from_be_bytes([packet[off], packet[off + 1]]);
+            let l = usize::from(u16::from_be_bytes([packet[off + 2], packet[off + 3]]));
+            let v = &packet[off + 4..off + 4 + l];
+            if t == kind && l == 8 && v[1] == 1 {
+                let port = u16::from_be_bytes([v[2], v[3]]);
+                let ip = Ipv4Addr::new(v[4], v[5], v[6], v[7]);
+                return Some(SocketAddr::from((ip, port)));
+            }
+            off += 4 + l.next_multiple_of(4);
+        }
+        None
+    };
+
+    for (flags, expected_origin) in [
+        (0x00u8, target_a1),
+        (0x02u8, target_a2),
+        (0x04u8, target_b1),
+        (0x06u8, target_b2),
+    ] {
+        let mut req = REQUEST.to_vec();
+        req.extend_from_slice(&[0x00, 0x03, 0x00, 0x04, 0, 0, 0, flags]);
+        // 附加大于 Basic 548B 上限的 PADDING，验证 Full 模式动态缓冲。
+        req.extend_from_slice(&[0x00, 0x26, 0x02, 0x58]);
+        req.resize(req.len() + 600, 0x5A);
+        let body_len = (req.len() - 20) as u16;
+        req[2..4].copy_from_slice(&body_len.to_be_bytes());
+        client.send_to(&req, target_a1).await.unwrap();
+        let mut buf = [0u8; 256];
+        let (size, from) = timeout(Duration::from_secs(2), client.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(from, expected_origin);
+        assert_eq!(&buf[0..2], &[0x01, 0x01]);
+        assert_eq!(parse_attr_addr(&buf[..size], 0x802b), Some(expected_origin));
+        assert_eq!(parse_attr_addr(&buf[..size], 0x802c), Some(target_b2));
+    }
+    stun.shutdown().await;
+}

@@ -591,5 +591,62 @@ fn config_rejects_incompatible_stun_bind_pairs() -> Result<(), Box<dyn std::erro
         ])
         .is_ok()
     );
+
+    // Full RFC 5780 模式校验：必须提供两个不同、同地址族的具体单播 IP 且主备绑定 IP 一致。
+    assert!(
+        parse(&[
+            "--stun-bind",
+            "127.0.0.1:3478",
+            "--stun-alt-bind",
+            "127.0.0.1:3479",
+            "--stun-alt-ip",
+            "127.0.0.2",
+        ])
+        .is_ok()
+    );
+    for bad in [
+        [
+            "--stun-bind",
+            "0.0.0.0:3478",
+            "--stun-alt-bind",
+            "0.0.0.0:3479",
+            "--stun-alt-ip",
+            "127.0.0.2",
+        ],
+        [
+            "--stun-bind",
+            "127.0.0.1:3478",
+            "--stun-alt-bind",
+            "127.0.0.1:3479",
+            "--stun-alt-ip",
+            "127.0.0.1",
+        ],
+        [
+            "--stun-bind",
+            "127.0.0.1:3478",
+            "--stun-alt-bind",
+            "127.0.0.1:3479",
+            "--stun-alt-ip",
+            "0.0.0.0",
+        ],
+        [
+            "--stun-bind",
+            "127.0.0.1:3478",
+            "--stun-alt-bind",
+            "127.0.0.1:3479",
+            "--stun-alt-ip",
+            "::1",
+        ],
+        [
+            "--stun-bind",
+            "127.0.0.1:3478",
+            "--stun-alt-bind",
+            "127.0.0.1:0",
+            "--stun-alt-ip",
+            "127.0.0.2",
+        ],
+    ] {
+        assert!(parse(&bad).is_err(), "RFC 5780 非法配置应被拒绝: {bad:?}");
+    }
     Ok(())
 }
