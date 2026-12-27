@@ -621,7 +621,7 @@ fn is_valid_unicast_ip(ip: IpAddr) -> bool {
 /// 约束：启用 `--stun-alt-ip` 时，主 IP（`stun_bind.ip()`）与副 IP（`stun_alt_ip`）必须是
 /// 同一地址族下的两个**不同具体单播 IP**，`stun_alt_bind.ip()` 若为具体 IP 则必须与主 IP 相同，
 /// 且两端口要么同时为 0（由系统分配后在副 IP 精确复用同一端口对），要么互不相同且非零。
-/// 这样才能保证 A1/A2/B1/B2 四个套接字拥有严格相同的端口对，避免错误宣告 `supports_rfc5780: true`。
+/// 这样才能保证 A1/A2/B1/B2 四个套接字拥有严格相同的端口对；公开端点的 IP、端口及实际可达性还需另行确认。
 pub fn validate_stun_rfc5780_config(
     config: &ServerConfig,
 ) -> Result<Option<(IpAddr, IpAddr, [u16; 2])>, ServerError> {

@@ -257,8 +257,7 @@ fn config_merges_and_validates_stun_settings() {
     );
 }
 
-/// Basic 双端口模式下收到带 change-IP / change-port 的 `CHANGE-REQUEST (0x0003)` 必须返回
-/// RFC 5389/5780 `420 Unknown Attribute`（列出 `0x0003`），而不是静默丢弃或伪造同 IP 响应。
+/// Basic 双端口模式无法处理任何 `CHANGE-REQUEST`，包括零标志，也须返回 420 并列出 `0x0003`。
 #[tokio::test]
 async fn basic_mode_returns_420_unknown_attribute_for_change_request() {
     let stun = EmbeddedStun::start(&config(LOCAL)).await;
@@ -266,7 +265,7 @@ async fn basic_mode_returns_420_unknown_attribute_for_change_request() {
     let target = (LOCAL, stun.ports().unwrap()[0]).into();
     let client = UdpSocket::bind((LOCAL, 0)).await.unwrap();
 
-    for flags in [0x02u8, 0x04u8, 0x06u8] {
+    for flags in [0x00u8, 0x02u8, 0x04u8, 0x06u8] {
         let mut req = REQUEST.to_vec();
         req[2..4].copy_from_slice(&8u16.to_be_bytes());
         req.extend_from_slice(&[0x00, 0x03, 0x00, 0x04, 0, 0, 0, flags]);
@@ -296,12 +295,6 @@ async fn basic_mode_returns_420_unknown_attribute_for_change_request() {
         );
     }
 
-    // flags == 0 的 CHANGE-REQUEST 不要求切换地址，仍返回正常 Binding Success。
-    let mut noop = REQUEST.to_vec();
-    noop[2..4].copy_from_slice(&8u16.to_be_bytes());
-    noop.extend_from_slice(&[0x00, 0x03, 0x00, 0x04, 0, 0, 0, 0]);
-    assert_eq!(probe(&client, target, &noop).await.len(), 44);
-
     // 畸形 CHANGE-REQUEST（长度非 4）必须被丢弃。
     let mut malformed = REQUEST.to_vec();
     malformed[2..4].copy_from_slice(&12u16.to_be_bytes());
@@ -329,9 +322,9 @@ async fn full_rfc5780_quad_socket_handles_change_request_and_padding() {
     let mut cfg = config(LOCAL);
     cfg.stun_alt_ip = Some(alt_ip);
     let stun = EmbeddedStun::start(&cfg).await;
-    let Some(ports) = stun.ports() else {
-        return;
-    };
+    let ports = stun
+        .ports()
+        .expect("127.0.0.2 可绑定时，RFC 5780 四套接字启动不应失败");
     assert!(stun.supports_rfc5780());
     assert_ne!(ports[0], ports[1]);
 
@@ -357,29 +350,55 @@ async fn full_rfc5780_quad_socket_handles_change_request_and_padding() {
         None
     };
 
-    for (flags, expected_origin) in [
-        (0x00u8, target_a1),
-        (0x02u8, target_a2),
-        (0x04u8, target_b1),
-        (0x06u8, target_b2),
+    for (flags, expected_origin, pad_len, expected_pad_len) in [
+        (0x00u8, target_a1, 600usize, 600usize),
+        (0x02u8, target_a2, 600, 600),
+        (0x04u8, target_b1, 600, 600),
+        (0x06u8, target_b2, 600, 600),
+        (0x00u8, target_a1, 0, 0),
+        (0x00u8, target_a1, 1, 1),
+        (0x00u8, target_a1, 3, 3),
+        (0x00u8, target_a1, 1468, 1428),
     ] {
         let mut req = REQUEST.to_vec();
         req.extend_from_slice(&[0x00, 0x03, 0x00, 0x04, 0, 0, 0, flags]);
-        // 附加大于 Basic 548B 上限的 PADDING，验证 Full 模式动态缓冲。
-        req.extend_from_slice(&[0x00, 0x26, 0x02, 0x58]);
-        req.resize(req.len() + 600, 0x5A);
+        // 覆盖大包、未对齐和 1500 字节请求，验证响应填充及长度上限。
+        req.extend_from_slice(&[0x00, 0x26]);
+        req.extend_from_slice(&(pad_len as u16).to_be_bytes());
+        req.resize(req.len() + pad_len.next_multiple_of(4), 0x5A);
         let body_len = (req.len() - 20) as u16;
         req[2..4].copy_from_slice(&body_len.to_be_bytes());
         client.send_to(&req, target_a1).await.unwrap();
-        let mut buf = [0u8; 256];
+        let mut buf = [0u8; 1501];
         let (size, from) = timeout(Duration::from_secs(2), client.recv_from(&mut buf))
             .await
             .unwrap()
             .unwrap();
         assert_eq!(from, expected_origin);
         assert_eq!(&buf[0..2], &[0x01, 0x01]);
+        assert_eq!(&buf[8..20], &REQUEST[8..20]);
+        assert_eq!(size, 20 + usize::from(u16::from_be_bytes([buf[2], buf[3]])));
+        assert!(size <= 1500);
         assert_eq!(parse_attr_addr(&buf[..size], 0x802b), Some(expected_origin));
         assert_eq!(parse_attr_addr(&buf[..size], 0x802c), Some(target_b2));
+
+        let mut offset = 20;
+        let mut padding = None;
+        while offset < size {
+            assert!(offset + 4 <= size);
+            let kind = u16::from_be_bytes([buf[offset], buf[offset + 1]]);
+            let len = usize::from(u16::from_be_bytes([buf[offset + 2], buf[offset + 3]]));
+            let end = offset + 4 + len.next_multiple_of(4);
+            assert!(end <= size);
+            if kind == 0x0026 {
+                assert!(padding.is_none());
+                padding = Some((len, &buf[offset + 4..end]));
+            }
+            offset = end;
+        }
+        let (len, value_and_alignment) = padding.expect("响应必须包含 PADDING");
+        assert_eq!(len, expected_pad_len);
+        assert!(value_and_alignment.iter().all(|&byte| byte == 0));
     }
     stun.shutdown().await;
 }

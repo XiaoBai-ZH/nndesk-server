@@ -62,7 +62,7 @@ pub(crate) struct ParsedBindingRequest {
     pub(crate) change_flags: u8,
     /// 请求是否携带 `CHANGE-REQUEST` 属性。
     pub(crate) has_change_request: bool,
-    /// 请求是否携带 `PADDING (0x0026)` 属性及其值长度（用于 Full RFC 5780 兼容校验）。
+    /// 请求中的 `PADDING (0x0026)` 值长度，用于在 Full RFC 5780 响应中回传。
     pub(crate) padding_len: Option<usize>,
 }
 
@@ -235,7 +235,7 @@ fn is_transient_recv_error(err: &io::Error) -> bool {
     )
 }
 
-/// Basic 双端口模式接收循环：不支持 `CHANGE-REQUEST` 变更时返回 RFC 5780 `420 Unknown Attribute`。
+/// Basic 双端口无法处理 `CHANGE-REQUEST`，即使标志为零也须返回 RFC 5780 `420 Unknown Attribute`。
 async fn serve_basic(primary: UdpSocket, secondary: UdpSocket) {
     let mut primary_buf = [0; MAX_BASIC_REQUEST + 1];
     let mut secondary_buf = [0; MAX_BASIC_REQUEST + 1];
@@ -260,7 +260,7 @@ async fn serve_basic(primary: UdpSocket, secondary: UdpSocket) {
         if !limiter.allow(peer.ip(), Instant::now()) {
             continue;
         }
-        if req.has_change_request && req.change_flags != 0 {
+        if req.has_change_request {
             let reply = encode_unknown_attribute_error(&req.transaction, ATTR_CHANGE_REQUEST);
             let _ = socket.send_to(&reply, peer).await;
         } else {
@@ -308,8 +308,13 @@ async fn serve_rfc5780(sockets: [UdpSocket; 4], addrs: [SocketAddr; 4]) {
         }
         let tx_idx = select_tx_socket_index(rx_idx, req.change_flags);
         let other_idx = rx_idx ^ 3;
-        let reply =
-            encode_rfc5780_response(&req.transaction, peer, addrs[tx_idx], addrs[other_idx]);
+        let reply = encode_rfc5780_response(
+            &req.transaction,
+            peer,
+            addrs[tx_idx],
+            addrs[other_idx],
+            req.padding_len,
+        );
         let _ = sockets[tx_idx].send_to(&reply, peer).await;
     }
 }
@@ -434,12 +439,13 @@ fn encode_basic_response(
     out.len()
 }
 
-/// 编码 Full RFC 5780 响应：附带 `RESPONSE-ORIGIN`（实际发包套接字）与 `OTHER-ADDRESS`（相对原目标）。
+/// 编码 Full RFC 5780 响应；回传零填充并按地址属性的实际大小限制总长度，避免超过接收上限。
 pub(crate) fn encode_rfc5780_response(
     transaction: &[u8; 12],
     peer: SocketAddr,
     response_origin: SocketAddr,
     other_addr: SocketAddr,
+    padding_len: Option<usize>,
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(128);
     out.extend_from_slice(&STUN_BINDING_SUCCESS.to_be_bytes());
@@ -456,6 +462,14 @@ pub(crate) fn encode_rfc5780_response(
         false,
     );
     append_addr_attr(&mut out, ATTR_OTHER_ADDRESS, other_addr, transaction, false);
+    if let Some(requested_len) = padding_len {
+        // 属性头和对齐字节也占用报文空间；IPv4 与 IPv6 地址属性长度不同。
+        let max_pad = MAX_FULL_REQUEST.saturating_sub(out.len() + 4) & !3;
+        let len = requested_len.min(max_pad);
+        out.extend_from_slice(&ATTR_PADDING.to_be_bytes());
+        out.extend_from_slice(&(len as u16).to_be_bytes());
+        out.resize(out.len() + len.next_multiple_of(4), 0);
+    }
     let body_len = (out.len() - HEADER) as u16;
     out[2..4].copy_from_slice(&body_len.to_be_bytes());
     out
@@ -643,11 +657,55 @@ mod tests {
         let peer = SocketAddr::from(([203, 0, 113, 10], 45678));
         let origin = SocketAddr::from(([198, 51, 100, 2], 3479));
         let other = SocketAddr::from(([198, 51, 100, 2], 3479));
-        let full = encode_rfc5780_response(&tx, peer, origin, other);
+        let full = encode_rfc5780_response(&tx, peer, origin, other, None);
         assert_eq!(&full[0..2], &STUN_BINDING_SUCCESS.to_be_bytes());
         assert_eq!(
             usize::from(u16::from_be_bytes([full[2], full[3]])),
             full.len() - HEADER
         );
+    }
+
+    /// 两种地址族使用不同的地址属性长度；填充须保持四字节对齐并服从完整报文上限。
+    #[test]
+    fn rfc5780_padding_respects_alignment_and_response_limit() {
+        let tx = [0u8; 12];
+        for addr in [
+            SocketAddr::from(([127, 0, 0, 1], 3478)),
+            SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], 3478)),
+        ] {
+            let base = encode_rfc5780_response(&tx, addr, addr, addr, None);
+            let max_pad = (MAX_FULL_REQUEST - base.len() - 4) & !3;
+            for (requested, expected) in [
+                (0, 0),
+                (1, 1),
+                (3, 3),
+                (600, 600),
+                (max_pad - 1, max_pad - 1),
+                (usize::MAX, max_pad),
+            ] {
+                let response = encode_rfc5780_response(&tx, addr, addr, addr, Some(requested));
+                assert_eq!(
+                    response.len(),
+                    base.len() + 4 + expected.next_multiple_of(4)
+                );
+                assert!(response.len() <= MAX_FULL_REQUEST);
+                assert_eq!(
+                    usize::from(u16::from_be_bytes([response[2], response[3]])),
+                    response.len() - HEADER
+                );
+                assert_eq!(
+                    &response[base.len()..base.len() + 2],
+                    &ATTR_PADDING.to_be_bytes()
+                );
+                assert_eq!(
+                    usize::from(u16::from_be_bytes([
+                        response[base.len() + 2],
+                        response[base.len() + 3],
+                    ])),
+                    expected
+                );
+                assert!(response[base.len() + 4..].iter().all(|&byte| byte == 0));
+            }
+        }
     }
 }

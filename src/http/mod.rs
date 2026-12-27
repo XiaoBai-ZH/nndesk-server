@@ -275,7 +275,8 @@ fn resolve_qad_advertisement(
 /// 构建 NAT 发现 v2 扩展：旧字段始终按实际绑定值保留，本结构仅承载外部可达地址与能力声明。
 ///
 /// 回退规则：未显式配置对外主机时优先取本次解析出的中继 URL 主机，再退到请求 Host 推导的同源主机名；
-/// 未显式配置对外端口时回退为实际绑定端口。只有存在可用 STUN 站点或已通过 SAN 校验的 QAD 端点时才输出对象。
+/// 未显式配置对外端口时回退为实际绑定端口。四套接字的能力通告还须与可检查的公开 IP 和端口一致；
+/// 域名是否直达监听地址由部署方保证。只有存在可用 STUN 站点或已通过 SAN 校验的 QAD 端点时才输出对象。
 fn build_nat_discovery(
     state: &AppState,
     relay_url: Option<&str>,
@@ -299,9 +300,23 @@ fn build_nat_discovery(
             .or_else(|| fallback_host.clone())
             .or_else(|| advertiseable_bind_ip(state.config.stun_bind));
         if let Some(host) = host {
-            // 仅当 config 满足 4-socket 校验且 EmbeddedStun 确实已全量绑定成功（relay_stun_ports 为 Some）时才通告 true。
+            // 检查最终通告主机，包括从 Relay URL 或请求 Host 回退得到的数值 IP。
+            let literal_host = host.trim();
+            let literal_host = literal_host
+                .strip_prefix('[')
+                .and_then(|value| value.strip_suffix(']'))
+                .unwrap_or(literal_host);
+            let direct_ip = literal_host
+                .parse::<std::net::IpAddr>()
+                .ok()
+                .is_none_or(|ip| ip.to_canonical() == state.config.stun_bind.ip().to_canonical());
             let supports_rfc5780 = crate::config::validate_stun_rfc5780_config(&state.config)
-                .is_ok_and(|opt| opt.is_some());
+                .is_ok_and(|opt| opt.is_some())
+                && state
+                    .config
+                    .public_stun_ports
+                    .is_none_or(|ports| ports == bound_ports)
+                && direct_ip;
             stun_sites.push(StunSite {
                 id: "embedded".to_owned(),
                 host,
