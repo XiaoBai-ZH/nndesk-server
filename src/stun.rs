@@ -30,6 +30,7 @@ const MAX_BASIC_REQUEST: usize = 548;
 /// Full RFC 5780 模式允许带 `PADDING (0x0026)` 的 MTU 级请求，避免固定 128B 缓冲区截断。
 const MAX_FULL_REQUEST: usize = 1500;
 const MAX_RESPONSE: usize = 68;
+const MAX_UNKNOWN_ATTRIBUTES: usize = 8;
 const MAX_IPS: usize = 4096;
 
 const STUN_BINDING_REQUEST: u16 = 0x0001;
@@ -42,6 +43,7 @@ const ATTR_ERROR_CODE: u16 = 0x0009;
 const ATTR_UNKNOWN_ATTRIBUTES: u16 = 0x000A;
 const ATTR_XOR_MAPPED_ADDRESS: u16 = 0x0020;
 const ATTR_PADDING: u16 = 0x0026;
+const ATTR_RESPONSE_PORT: u16 = 0x0027;
 const ATTR_RESPONSE_ORIGIN: u16 = 0x802B;
 const ATTR_OTHER_ADDRESS: u16 = 0x802C;
 
@@ -55,7 +57,7 @@ const TOKEN_INTERVAL: Duration = Duration::from_micros(12_500);
 const BURST: u32 = 160;
 
 /// 解析后的合法 Binding 请求元数据。
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ParsedBindingRequest {
     pub(crate) transaction: [u8; 12],
     /// `CHANGE-REQUEST` 低位标志（仅保留 `CHANGE_IP_FLAG | CHANGE_PORT_FLAG`）。
@@ -64,6 +66,10 @@ pub(crate) struct ParsedBindingRequest {
     pub(crate) has_change_request: bool,
     /// 请求中的 `PADDING (0x0026)` 值长度，用于在 Full RFC 5780 响应中回传。
     pub(crate) padding_len: Option<usize>,
+    /// `RESPONSE-PORT` 与 `PADDING` 互斥，即使未知属性列表已满也必须保留此状态。
+    pub(crate) has_response_port: bool,
+    /// 仅保存有限个不同的强制属性，避免错误响应随请求无限增长。
+    pub(crate) unknown_required_attrs: Vec<u16>,
 }
 
 /// 套接字由同一任务持有，确保限流和多端口生命周期一致。
@@ -235,7 +241,7 @@ fn is_transient_recv_error(err: &io::Error) -> bool {
     )
 }
 
-/// Basic 双端口无法处理 `CHANGE-REQUEST`，即使标志为零也须返回 RFC 5780 `420 Unknown Attribute`。
+/// Basic 双端口与完整模式共用属性错误判断，确保限流后再回包。
 async fn serve_basic(primary: UdpSocket, secondary: UdpSocket) {
     let mut primary_buf = [0; MAX_BASIC_REQUEST + 1];
     let mut secondary_buf = [0; MAX_BASIC_REQUEST + 1];
@@ -260,8 +266,7 @@ async fn serve_basic(primary: UdpSocket, secondary: UdpSocket) {
         if !limiter.allow(peer.ip(), Instant::now()) {
             continue;
         }
-        if req.has_change_request {
-            let reply = encode_unknown_attribute_error(&req.transaction, ATTR_CHANGE_REQUEST);
+        if let Some(reply) = binding_request_error(&req, true) {
             let _ = socket.send_to(&reply, peer).await;
         } else {
             let mut reply = [0; MAX_RESPONSE];
@@ -275,6 +280,7 @@ async fn serve_basic(primary: UdpSocket, secondary: UdpSocket) {
 ///
 /// 索引布局：`0 = (A, p1)`, `1 = (A, p2)`, `2 = (B, p1)`, `3 = (B, p2)`。
 /// 异或 bit1（`0x02`）切换 IP，异或 bit0（`0x01`）切换端口，`rx_idx ^ 3` 即为相对原目标的 `OTHER-ADDRESS`。
+/// 属性错误使用接收套接字回复，避免无效请求中的 `CHANGE-REQUEST` 改变响应来源。
 async fn serve_rfc5780(sockets: [UdpSocket; 4], addrs: [SocketAddr; 4]) {
     let mut bufs = [
         vec![0u8; MAX_FULL_REQUEST + 1],
@@ -306,6 +312,10 @@ async fn serve_rfc5780(sockets: [UdpSocket; 4], addrs: [SocketAddr; 4]) {
         if !limiter.allow(peer.ip(), Instant::now()) {
             continue;
         }
+        if let Some(reply) = binding_request_error(&req, false) {
+            let _ = sockets[rx_idx].send_to(&reply, peer).await;
+            continue;
+        }
         let tx_idx = select_tx_socket_index(rx_idx, req.change_flags);
         let other_idx = rx_idx ^ 3;
         let reply = encode_rfc5780_response(
@@ -334,7 +344,7 @@ pub(crate) const fn select_tx_socket_index(rx_idx: usize, change_flags: u8) -> u
     rx_idx ^ flip_ip ^ flip_port
 }
 
-/// 严格校验并解析 RFC 5389/5780 Binding 请求；按 4 字节对齐遍历属性并校验 `CHANGE-REQUEST` 长度。
+/// 严格校验报文并收集有限的未知强制属性；可选属性不影响兼容性。
 pub(crate) fn parse_binding_request(
     packet: &[u8],
     max_request_len: usize,
@@ -354,6 +364,8 @@ pub(crate) fn parse_binding_request(
     let mut has_change_request = false;
     let mut change_flags = 0u8;
     let mut padding_len = None;
+    let mut has_response_port = false;
+    let mut unknown_required_attrs = Vec::new();
     while !attrs.is_empty() {
         let attr_type = u16::from_be_bytes(attrs.get(0..2)?.try_into().ok()?);
         let length = usize::from(u16::from_be_bytes(attrs.get(2..4)?.try_into().ok()?));
@@ -367,6 +379,19 @@ pub(crate) fn parse_binding_request(
             change_flags = value[3] & (CHANGE_IP_FLAG | CHANGE_PORT_FLAG);
         } else if attr_type == ATTR_PADDING {
             padding_len = Some(length);
+        } else if attr_type < 0x8000 {
+            has_response_port |= attr_type == ATTR_RESPONSE_PORT;
+            if !unknown_required_attrs.contains(&attr_type) {
+                // 优先保留 RESPONSE-PORT，即使此前已有过多未知属性。
+                if unknown_required_attrs.len() == MAX_UNKNOWN_ATTRIBUTES
+                    && attr_type == ATTR_RESPONSE_PORT
+                {
+                    unknown_required_attrs.pop();
+                }
+                if unknown_required_attrs.len() < MAX_UNKNOWN_ATTRIBUTES {
+                    unknown_required_attrs.push(attr_type);
+                }
+            }
         }
         attrs = attrs.get(4 + length.next_multiple_of(4)..)?;
     }
@@ -376,6 +401,8 @@ pub(crate) fn parse_binding_request(
         change_flags,
         has_change_request,
         padding_len,
+        has_response_port,
+        unknown_required_attrs,
     })
 }
 
@@ -475,29 +502,65 @@ pub(crate) fn encode_rfc5780_response(
     out
 }
 
-/// 编码 RFC 5389/5780 `420 Unknown Attribute` 错误响应，显式回传不被支持的属性类型。
-pub(crate) fn encode_unknown_attribute_error(transaction: &[u8; 12], unknown_attr: u16) -> Vec<u8> {
-    let reason = b"Unknown Attribute";
+/// 在两种模式中统一错误优先级；关键属性优先进入有限的 420 列表。
+fn binding_request_error(req: &ParsedBindingRequest, basic: bool) -> Option<Vec<u8>> {
+    if req.has_response_port && req.padding_len.is_some() {
+        return Some(encode_binding_error(&req.transaction, None));
+    }
+    if !req.has_response_port
+        && !(basic && req.has_change_request)
+        && req.unknown_required_attrs.is_empty()
+    {
+        return None;
+    }
+    let mut unknown = Vec::with_capacity(MAX_UNKNOWN_ATTRIBUTES);
+    if basic && req.has_change_request {
+        unknown.push(ATTR_CHANGE_REQUEST);
+    }
+    if req.has_response_port {
+        unknown.push(ATTR_RESPONSE_PORT);
+    }
+    for &kind in &req.unknown_required_attrs {
+        if unknown.len() == MAX_UNKNOWN_ATTRIBUTES {
+            break;
+        }
+        if !unknown.contains(&kind) {
+            unknown.push(kind);
+        }
+    }
+    Some(encode_binding_error(&req.transaction, Some(&unknown)))
+}
+
+/// 编码 400 或 420；未知属性按实际数量对齐，且由调用方限制其个数。
+fn encode_binding_error(transaction: &[u8; 12], unknown_attrs: Option<&[u16]>) -> Vec<u8> {
+    let (number, reason): (u8, &[u8]) = if unknown_attrs.is_some() {
+        (20, b"Unknown Attribute")
+    } else {
+        (0, b"Bad Request")
+    };
     let err_val_len = 4 + reason.len();
     let err_padded = err_val_len.next_multiple_of(4);
-    let mut out = Vec::with_capacity(HEADER + 4 + err_padded + 8);
+    let mut out = Vec::with_capacity(HEADER + 4 + err_padded + 4 + MAX_UNKNOWN_ATTRIBUTES * 2);
     out.extend_from_slice(&STUN_BINDING_ERROR.to_be_bytes());
     out.extend_from_slice(&0u16.to_be_bytes());
     out.extend_from_slice(&COOKIE);
     out.extend_from_slice(transaction);
 
-    // ERROR-CODE (0x0009): class=4, number=20
     out.extend_from_slice(&ATTR_ERROR_CODE.to_be_bytes());
     out.extend_from_slice(&(err_val_len as u16).to_be_bytes());
-    out.extend_from_slice(&[0, 0, 4, 20]);
+    out.extend_from_slice(&[0, 0, 4, number]);
     out.extend_from_slice(reason);
     out.resize(out.len() + (err_padded - err_val_len), 0);
 
-    // UNKNOWN-ATTRIBUTES (0x000A): 列出不支持的属性，按 4 字节对齐补零。
-    out.extend_from_slice(&ATTR_UNKNOWN_ATTRIBUTES.to_be_bytes());
-    out.extend_from_slice(&2u16.to_be_bytes());
-    out.extend_from_slice(&unknown_attr.to_be_bytes());
-    out.extend_from_slice(&[0, 0]);
+    if let Some(attrs) = unknown_attrs {
+        out.extend_from_slice(&ATTR_UNKNOWN_ATTRIBUTES.to_be_bytes());
+        let len = attrs.len() * 2;
+        out.extend_from_slice(&(len as u16).to_be_bytes());
+        for attr in attrs {
+            out.extend_from_slice(&attr.to_be_bytes());
+        }
+        out.resize(out.len() + (len.next_multiple_of(4) - len), 0);
+    }
 
     let body_len = (out.len() - HEADER) as u16;
     out[2..4].copy_from_slice(&body_len.to_be_bytes());
@@ -621,6 +684,77 @@ mod tests {
         assert!(parse_binding_request(&bad_cr, MAX_FULL_REQUEST).is_none());
     }
 
+    /// 超过上限时仍须识别末尾的 RESPONSE-PORT，且互斥属性优先产生 400。
+    #[test]
+    fn required_attributes_are_bounded_and_bad_request_takes_precedence() {
+        let tx = [7u8; 12];
+        let mut req = Vec::new();
+        req.extend_from_slice(&STUN_BINDING_REQUEST.to_be_bytes());
+        req.extend_from_slice(&0u16.to_be_bytes());
+        req.extend_from_slice(&COOKIE);
+        req.extend_from_slice(&tx);
+        for kind in [
+            0x002a,
+            0x002a,
+            0x8022,
+            0x8028,
+            0x80ff,
+            0x0030,
+            0x0031,
+            0x0032,
+            0x0033,
+            0x0034,
+            0x0035,
+            0x0036,
+            0x0037,
+            ATTR_RESPONSE_PORT,
+        ] {
+            req.extend_from_slice(&kind.to_be_bytes());
+            req.extend_from_slice(&0u16.to_be_bytes());
+        }
+        req.extend_from_slice(&ATTR_CHANGE_REQUEST.to_be_bytes());
+        req.extend_from_slice(&4u16.to_be_bytes());
+        req.extend_from_slice(&[0, 0, 0, 6]);
+        let body_len = (req.len() - HEADER) as u16;
+        req[2..4].copy_from_slice(&body_len.to_be_bytes());
+        let parsed = parse_binding_request(&req, MAX_FULL_REQUEST).unwrap();
+        assert!(parsed.has_response_port);
+        assert!(parsed.has_change_request);
+        assert_eq!(parsed.unknown_required_attrs.len(), MAX_UNKNOWN_ATTRIBUTES);
+        assert!(parsed.unknown_required_attrs.contains(&ATTR_RESPONSE_PORT));
+        assert_eq!(
+            parsed
+                .unknown_required_attrs
+                .iter()
+                .filter(|&&kind| kind == 0x002a)
+                .count(),
+            1
+        );
+        assert!(
+            parsed
+                .unknown_required_attrs
+                .iter()
+                .all(|&kind| kind < 0x8000)
+        );
+        for basic in [false, true] {
+            let err = binding_request_error(&parsed, basic).unwrap();
+            assert_eq!(&err[26..28], &[4, 20]);
+            assert!(err.len() <= MAX_RESPONSE);
+        }
+
+        req.extend_from_slice(&ATTR_PADDING.to_be_bytes());
+        req.extend_from_slice(&0u16.to_be_bytes());
+        let body_len = (req.len() - HEADER) as u16;
+        req[2..4].copy_from_slice(&body_len.to_be_bytes());
+        let parsed = parse_binding_request(&req, MAX_FULL_REQUEST).unwrap();
+        for basic in [false, true] {
+            let err = binding_request_error(&parsed, basic).unwrap();
+            assert_eq!(&err[26..28], &[4, 0]);
+            assert_eq!(&err[28..39], b"Bad Request");
+            assert_eq!(err.len(), 40);
+        }
+    }
+
     /// 验证 4-socket 索引映射与 `420` / Full RFC 5780 线缆编码。
     #[test]
     fn encodes_420_error_and_rfc5780_socket_selection() {
@@ -637,7 +771,7 @@ mod tests {
         );
 
         let tx = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
-        let err = encode_unknown_attribute_error(&tx, ATTR_CHANGE_REQUEST);
+        let err = encode_binding_error(&tx, Some(&[ATTR_CHANGE_REQUEST]));
         assert_eq!(&err[0..2], &STUN_BINDING_ERROR.to_be_bytes());
         assert_eq!(&err[8..20], &tx);
         // ERROR-CODE class=4, number=20

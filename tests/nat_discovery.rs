@@ -195,6 +195,12 @@ async fn explicit_public_advertisement_and_extra_stun_sites_override_nat_discove
 async fn rfc5780_advertisement_requires_direct_public_endpoints()
 -> Result<(), Box<dyn std::error::Error>> {
     let alt_ip = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
+    // macOS 未配置备用回环地址时跳过实际套接字流程；其他错误必须暴露。
+    match UdpSocket::bind((alt_ip, 0)).await {
+        Ok(socket) => drop(socket),
+        Err(error) if error.kind() == std::io::ErrorKind::AddrNotAvailable => return Ok(()),
+        Err(error) => return Err(error.into()),
+    }
     let client = http_client();
     for (public_host, matching_ports, relay_url, expected) in [
         (None, None, "https://relay.example.com", true),
